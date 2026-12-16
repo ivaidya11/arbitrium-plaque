@@ -18,7 +18,7 @@ D_N     = 4e5        # μm²/h
 B_INIT  = 1/320      # /μm²  (his figure caption)
 ALPHA   = 0.005
 TAU     = 1.5        # latency in units of 1/g(n), not hours
-L       = 3000.0     # μm
+L       = 6000.0     # μm
 T       = 10.0       # h
 K_ADS   = 160        # comes from eta = 8 * 10^4  and a 0.5mm
 DELTA   = 0.003
@@ -63,7 +63,7 @@ def run(N, n_stages=10, k=K_ADS, B_init=B_INIT, alpha=ALPHA, nutrient=True,
  
     B0   = np.full(N, B_init)
     I0 = np.zeros(n_stages * N)
-    I0[0] = 1.0 / dx**2        # one infected bacterium in the first cell
+    I0[0] = 1.0 / (np.pi * dx**2)        # one infected bacterium in the first cell
     P0 = np.zeros(N)
     Lys0 = np.zeros(N)
     # P0[x < 20.0] = 0.1
