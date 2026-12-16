@@ -21,14 +21,16 @@ TAU     = 1.5        # latency in units of 1/g(n), not hours
 L       = 3000.0     # μm
 T       = 10.0       # h
 K_ADS   = 160        # comes from eta = 8 * 10^4  and a 0.5mm
+DELTA   = 0.003
  
  
-def laplacian(u, dx):
-    """Second derivative with no-flux (mirrored) ends."""
-    lap = (np.roll(u, 1) - 2.0 * u + np.roll(u, -1)) / dx**2
-    lap[0]  = (u[1]  - u[0])  / dx**2
-    lap[-1] = (u[-2] - u[-1]) / dx**2
-    return lap
+def laplacian_radial(u, dx, r):
+    """(1/r) d/dr (r du/dr), conservative form, no-flux at both ends."""
+    n = len(u)
+    rf = np.arange(n + 1) * dx          # cell faces: 0, dx, 2dx, ...
+    flux = np.zeros(n + 1)
+    flux[1:-1] = rf[1:-1] * (u[1:] - u[:-1]) / dx
+    return (flux[1:] - flux[:-1]) / (r * dx)
  
  
 def front_position(B_profile, x, level=0.5 * B_INIT):
@@ -41,22 +43,23 @@ def front_position(B_profile, x, level=0.5 * B_INIT):
  
 def run(N, n_stages=10, k=K_ADS, B_init=B_INIT, alpha=ALPHA, nutrient=True,
         g_max=G_MAX, K_monod=K_MONOD, n0=N0, D_n=D_N, tau=TAU, D_p=D_P, beta=BETA,
-        L_dom=L, T=T, n_times=101, rtol=1e-8, atol=1e-10):
+        L_dom=L, T=T, n_times=101, rtol=1e-8, atol=1e-10, growth=True, delta=DELTA):
     """Integrate the model on an N-point grid. Returns (speed, sol, x).
  
     State layout:  [ B | I_0 ... I_{n-1} | L | P | N | D ],  length (n_stages + 5) * N
     """
     dx = L_dom / N
+    r = (np.arange(N) + 0.5) * dx
     x = np.linspace(0.0, L_dom - dx, N)
     t_eval = np.linspace(0.0, T, n_times)
  
     # n sequential compartments at rate r give mean latency n/r = tau
  
     B0   = np.full(N, B_init)
-    I0   = np.zeros(n_stages * N)
-    Lys0 = np.zeros(N)
+    I0 = np.zeros(n_stages * N)
+    I0[0] = 1.0 / dx**2        # one infected bacterium in the first cell
     P0   = np.zeros(N)
-    P0[x < 20.0] = 0.1
+    # P0[x < 20.0] = 0.1
     nut0 = np.full(N, n0)
     dec0 = np.zeros(N)
     y0 = np.concatenate([B0, I0, Lys0, P0, nut0, dec0])
@@ -76,18 +79,26 @@ def run(N, n_stages=10, k=K_ADS, B_init=B_INIT, alpha=ALPHA, nutrient=True,
         infect  = k * P * B
         to_lyso = alpha * infect
 
-        dB = g * B - infect
+        # dB = g * B - infect
+        
 
         dI = np.empty_like(I)
         dI[0] = infect - to_lyso - r * I[0]
+
+        #growth flag
+        grow = 1.0 if growth else 0.0
+        dB   = grow * g * B - infect
+        dLys = to_lyso + grow * g * Lys
+        dnut = -grow * g * (B + Lys) + D_n * laplacian(nut, dx, r)
+
         for i in range(1, n):
             dI[i] = r * (I[i-1] - I[i])
 
-        dLys = to_lyso + g * Lys
+        # dLys = to_lyso + g * Lys
         dP   = (beta * r * I[-1]
                 - k * P * (B + I.sum(axis=0) + Lys)
-                + D_p * laplacian(P, dx))
-        dnut = -g * (B + Lys) + D_n * laplacian(nut, dx)
+                + D_p * laplacian(P, dx, r) - delta * P)
+        # dnut = -g * (B + Lys) + D_n * laplacian(nut, dx)
         ddec = to_lyso
 
         return np.concatenate([dB, dI.ravel(), dLys, dP, dnut, ddec])
