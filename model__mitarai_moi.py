@@ -2,18 +2,25 @@
  
 import numpy as np
 from scipy.integrate import solve_ivp
- 
+import scipy.sparse as sp
+
+
  
 # ----------------------------------------------------------------------
 # defaults (dimensionless)
 # ----------------------------------------------------------------------
-K_ADS  = 1.0        # adsorption rate
-B_INIT = 1.0        # initial susceptible density
-TAU    = 1.5        # mean latent period (same for any n_stages)
-D_P    = 1.0        # phage diffusion
-BETA   = 50.0       # burst size
-L      = 60.0       # domain length
-T      = 16.0       # total time
+G_MAX   = 2.0        # /h
+N0      = 30.0       # /μm²
+K_MONOD = N0 / 5
+BETA    = 100.0
+D_P     = 4e4        # μm²/h
+D_N     = 4e5        # μm²/h
+B_INIT  = 1/320      # /μm²  (his figure caption)
+ALPHA   = 0.005
+TAU     = 1.5        # latency in units of 1/g(n), not hours
+L       = 3000.0     # μm
+T       = 10.0       # h
+K_ADS   = 160        # comes from eta = 8 * 10^4  and a 0.5mm
  
  
 def laplacian(u, dx):
@@ -24,7 +31,7 @@ def laplacian(u, dx):
     return lap
  
  
-def front_position(B_profile, x, level=0.5):
+def front_position(B_profile, x, level=0.5 * B_INIT):
     """Largest x where B is still below `level`; nan if there is none."""
     idx = np.where(B_profile < level)[0]
     if idx.size == 0:
@@ -32,49 +39,68 @@ def front_position(B_profile, x, level=0.5):
     return x[idx[-1]]
  
  
-def run(N, n_stages=10, k=K_ADS, B_init=B_INIT, tau=TAU, D=D_P, beta=BETA,
-        L=L, T=T, n_times=101, rtol=1e-8, atol=1e-10):
+def run(N, n_stages=10, k=K_ADS, B_init=B_INIT, alpha=ALPHA, nutrient=True,
+        g_max=G_MAX, K_monod=K_MONOD, n0=N0, D_n=D_N, tau=TAU, D_p=D_P, beta=BETA,
+        L_dom=L, T=T, n_times=101, rtol=1e-8, atol=1e-10):
     """Integrate the model on an N-point grid. Returns (speed, sol, x).
  
-    State layout:  [ B | I_0 ... I_{n-1} | P ],  length (n_stages + 2) * N
+    State layout:  [ B | I_0 ... I_{n-1} | L | P | N | D ],  length (n_stages + 5) * N
     """
-    dx = L / N
-    x = np.linspace(0.0, L - dx, N)
+    dx = L_dom / N
+    x = np.linspace(0.0, L_dom - dx, N)
     t_eval = np.linspace(0.0, T, n_times)
  
     # n sequential compartments at rate r give mean latency n/r = tau
-    r = n_stages / tau
  
-    B0 = np.full(N, B_init)
-    I0 = np.zeros(n_stages * N)
-    P0 = np.zeros(N)
-    P0[x < 0.5] = 0.1
-    y0 = np.concatenate([B0, I0, P0])
+    B0   = np.full(N, B_init)
+    I0   = np.zeros(n_stages * N)
+    Lys0 = np.zeros(N)
+    P0   = np.zeros(N)
+    P0[x < 20.0] = 0.1
+    nut0 = np.full(N, n0)
+    dec0 = np.zeros(N)
+    y0 = np.concatenate([B0, I0, Lys0, P0, nut0, dec0])
  
     def rhs(t, y):
-        B = y[0:N]
-        I = y[N:(n_stages + 1) * N].reshape(n_stages, N)
-        P = y[-N:]
- 
-        infect = k * P * B
- 
-        dB = -infect
- 
+        n   = n_stages
+        B   = y[0:N]
+        I   = y[N:(n+1)*N].reshape(n, N)
+        Lys = y[(n+1)*N:(n+2)*N]
+        P   = y[(n+2)*N:(n+3)*N]
+        nut = y[(n+3)*N:(n+4)*N]
+        # dec is a pure accumulator — its value is never read
+
+        g = g_max * nut / (nut + K_monod) if nutrient else np.ones(N)
+        r = (n / tau) * g
+
+        infect  = k * P * B
+        to_lyso = alpha * infect
+
+        dB = g * B - infect
+
         dI = np.empty_like(I)
-        dI[0] = infect - r * I[0]
-        for i in range(1, n_stages):
-            dI[i] = r * (I[i - 1] - I[i])
+        dI[0] = infect - to_lyso - r * I[0]
+        for i in range(1, n):
+            dI[i] = r * (I[i-1] - I[i])
+
+        dLys = to_lyso + g * Lys
+        dP   = (beta * r * I[-1]
+                - k * P * (B + I.sum(axis=0) + Lys)
+                + D_p * laplacian(P, dx))
+        dnut = -g * (B + Lys) + D_n * laplacian(nut, dx)
+        ddec = to_lyso
+
+        return np.concatenate([dB, dI.ravel(), dLys, dP, dnut, ddec])
+    nb  = n_stages + 5
+    tri = sp.diags([1.0, 1.0, 1.0], [-1, 0, 1], shape=(N, N))
+    jac_sparsity = sp.kron(np.ones((nb, nb)), tri, format="csr")
  
-        dP = beta * r * I[-1] - infect + D * laplacian(P, dx)
- 
-        return np.concatenate([dB, dI.ravel(), dP])
- 
-    sol = solve_ivp(rhs, (0.0, T), y0, method="LSODA",
-                    t_eval=t_eval, rtol=rtol, atol=atol)
+    sol = solve_ivp(rhs, (0.0, T), y0, method="BDF", t_eval=t_eval,
+                rtol=1e-6, atol=atol, jac_sparsity=jac_sparsity)
  
     B = sol.y[0:N, :]
-    pos = np.array([front_position(B[:, ti], x) for ti in range(sol.t.size)])
- 
+    pos = np.array([front_position(B[:, ti], x, 0.5 * B_init)
+                    for ti in range(sol.t.size)]) 
     late = (sol.t > 0.5 * sol.t[-1]) & np.isfinite(pos)
     speed, _ = np.polyfit(sol.t[late], pos[late], 1)
  

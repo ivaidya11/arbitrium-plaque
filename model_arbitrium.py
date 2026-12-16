@@ -20,7 +20,7 @@ ALPHA   = 0.005
 TAU     = 1.5        # latency in units of 1/g(n), not hours
 L       = 3000.0     # μm
 T       = 10.0       # h
-K_ADS   = 1.0
+K_ADS   = 160        # comes from eta = 8 * 10^4  and a 0.5mm
  
  
 def laplacian(u, dx):
@@ -44,7 +44,7 @@ def run(N, n_stages=10, k=K_ADS, B_init=B_INIT, alpha=ALPHA, nutrient=True,
         L_dom=L, T=T, n_times=101, rtol=1e-8, atol=1e-10):
     """Integrate the model on an N-point grid. Returns (speed, sol, x).
  
-    State layout:  [ B | I_0 ... I_{n-1} | P ],  length (n_stages + 2) * N
+    State layout:  [ B | I_0 ... I_{n-1} | L | P | N | D ],  length (n_stages + 5) * N
     """
     dx = L_dom / N
     x = np.linspace(0.0, L_dom - dx, N)
