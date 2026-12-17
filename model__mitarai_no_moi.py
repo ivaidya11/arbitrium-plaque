@@ -49,9 +49,28 @@ def front_position(B_profile, x, level=0.5 * B_INIT):
 def run(N, n_stages=10, k=K_ADS, B_init=B_INIT, alpha=ALPHA, nutrient=True,
         g_max=G_MAX, K_monod=K_MONOD, n0=N0, D_n=D_N, tau=TAU, D_p=D_P, beta=BETA,
         L_dom=L, T=T, n_times=101, rtol=1e-8, atol=1e-10, growth=True, delta=DELTA, radial=True):
-    """Integrate the model on an N-point grid. Returns (speed, sol, x).
- 
-    State layout:  [ B | I_0 ... I_{n-1} | L | P | N | D ],  length (n_stages + 5) * N
+    """Integrate the model on an N-point radial grid.
+
+    Returns (radius, sol, r):
+      radius  final plaque radius: the outermost ring where B has fallen below
+              half its initial value at the last output time.  nan if the front
+              never forms.  (A straight-line speed is not reported: the front
+              decelerates to a stop as the lawn exhausts the nutrient, so any
+              fitted slope depends on the window chosen.)
+      sol     the solve_ivp result; sol.y has shape ((n_stages + 5) * N, n_times).
+      r       ring centres, (arange(N) + 0.5) * dx.
+
+    State layout — blocks of N, in this order:
+        [ B | I_0 ... I_{n-1} | L | P | nut | dec ],  (n_stages + 5) * N total
+
+    With n = n_stages, block j spans sol.y[j*N : (j+1)*N, :]:
+        B    0            uninfected bacteria
+        I_i  1 .. n       infected, maturation stage i (I_{n-1} is about to lyse)
+        L    n+1          lysogens — these keep growing, unlike dec
+        P    n+2          free phage
+        nut  n+3          nutrient
+        dec  n+4  (-N:)   cumulative lysogeny decisions; a pure accumulator,
+                          never read by the dynamics
     """
     dx = L_dom / N
     r = (np.arange(N) + 0.5) * dx        # cell centres, either geometry
@@ -117,14 +136,14 @@ def run(N, n_stages=10, k=K_ADS, B_init=B_INIT, alpha=ALPHA, nutrient=True,
     B = sol.y[0:N, :]
     pos = np.array([front_position(B[:, ti], r, 0.5 * B_init)
                     for ti in range(sol.t.size)])
-    late = (sol.t > 0.5 * sol.t[-1]) & np.isfinite(pos)
-    speed, _ = np.polyfit(sol.t[late], pos[late], 1)
- 
-    return speed, sol, r
+    finite = pos[np.isfinite(pos)]
+    radius = finite[-1] if finite.size else np.nan
+
+    return radius, sol, r
  
  
 if __name__ == "__main__":
-    v_cart, _, _ = run(600, radial=False)
-    v_rad,  _, _ = run(600, radial=True)
-    print(f"cartesian v = {v_cart:.2f}   radial v = {v_rad:.2f}")
+    R_cart, _, _ = run(600, radial=False)
+    R_rad,  _, _ = run(600, radial=True)
+    print(f"cartesian R = {R_cart:.0f} um   radial R = {R_rad:.0f} um")
  

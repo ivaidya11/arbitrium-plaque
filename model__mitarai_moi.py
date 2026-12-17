@@ -18,7 +18,7 @@ D_N     = 4e5        # μm²/h
 B_INIT  = 1/320      # /μm²  (his figure caption)
 ALPHA   = 0.005
 TAU     = 1.5        # latency in units of 1/g(n), not hours
-L       = 3000.0     # μm
+L       = 6000.0     # μm
 T       = 10.0       # h
 K_ADS   = 160        # comes from eta = 8 * 10^4  and a 0.5mm
 DELTA   = 0.003
@@ -32,6 +32,11 @@ def laplacian_radial(u, dx, r):
     flux[1:-1] = rf[1:-1] * (u[1:] - u[:-1]) / dx
     return (flux[1:] - flux[:-1]) / (r * dx)
  
+def laplacian_cartesian(u, dx, r=None):
+    lap = (np.roll(u, 1) - 2.0 * u + np.roll(u, -1)) / dx**2
+    lap[0]  = (u[1]  - u[0])  / dx**2
+    lap[-1] = (u[-2] - u[-1]) / dx**2
+    return lap
  
 def front_position(B_profile, x, level=0.5 * B_INIT):
     """Largest x where B is still below `level`; nan if there is none."""
@@ -43,22 +48,43 @@ def front_position(B_profile, x, level=0.5 * B_INIT):
  
 def run(N, n_stages=10, k=K_ADS, B_init=B_INIT, alpha=ALPHA, nutrient=True,
         g_max=G_MAX, K_monod=K_MONOD, n0=N0, D_n=D_N, tau=TAU, D_p=D_P, beta=BETA,
-        L_dom=L, T=T, n_times=101, rtol=1e-8, atol=1e-10, growth=True, delta=DELTA):
-    """Integrate the model on an N-point grid. Returns (speed, sol, x).
- 
-    State layout:  [ B | I_0 ... I_{n-1} | L | P | N | D ],  length (n_stages + 5) * N
+        L_dom=L, T=T, n_times=101, rtol=1e-8, atol=1e-10, growth=True, delta=DELTA, radial=True, rule='moi'):
+    """Integrate the model on an N-point radial grid.
+
+    Returns (radius, sol, r):
+      radius  final plaque radius: the outermost ring where B has fallen below
+              half its initial value at the last output time.  nan if the front
+              never forms.  (A straight-line speed is not reported: the front
+              decelerates to a stop as the lawn exhausts the nutrient, so any
+              fitted slope depends on the window chosen.)
+      sol     the solve_ivp result; sol.y has shape ((n_stages + 5) * N, n_times).
+      r       ring centres, (arange(N) + 0.5) * dx.
+
+    State layout — blocks of N, in this order:
+        [ B | I_0 ... I_{n-1} | L | P | nut | dec ],  (n_stages + 5) * N total
+
+    With n = n_stages, block j spans sol.y[j*N : (j+1)*N, :]:
+        B    0            uninfected bacteria
+        I_i  1 .. n       infected, maturation stage i (I_{n-1} is about to lyse)
+        L    n+1          lysogens — these keep growing, unlike dec
+        P    n+2          free phage
+        nut  n+3          nutrient
+        dec  n+4  (-N:)   cumulative lysogeny decisions; a pure accumulator,
+                          never read by the dynamics
     """
     dx = L_dom / N
-    r = (np.arange(N) + 0.5) * dx
-    x = np.linspace(0.0, L_dom - dx, N)
+    r = (np.arange(N) + 0.5) * dx        # cell centres, either geometry
+    lap = ((lambda u: laplacian_radial(u, dx, r)) if radial
+           else (lambda u: laplacian_cartesian(u, dx)))
     t_eval = np.linspace(0.0, T, n_times)
  
     # n sequential compartments at rate r give mean latency n/r = tau
  
     B0   = np.full(N, B_init)
     I0 = np.zeros(n_stages * N)
-    I0[0] = 1.0 / dx**2        # one infected bacterium in the first cell
-    P0   = np.zeros(N)
+    I0[0] = 1.0 / (np.pi * dx**2)        # one infected bacterium in the first cell
+    P0 = np.zeros(N)
+    Lys0 = np.zeros(N)
     # P0[x < 20.0] = 0.1
     nut0 = np.full(N, n0)
     dec0 = np.zeros(N)
@@ -74,30 +100,31 @@ def run(N, n_stages=10, k=K_ADS, B_init=B_INIT, alpha=ALPHA, nutrient=True,
         # dec is a pure accumulator — its value is never read
 
         g = g_max * nut / (nut + K_monod) if nutrient else np.ones(N)
-        r = (n / tau) * g
+        r_mat = (n / tau) * g
 
         infect  = k * P * B
-        to_lyso = alpha * infect
+        if rule == "constant":
+            to_lyso = alpha * infect
+        elif rule == "moi":
+            to_lyso = alpha * k * P * I[0]
 
         # dB = g * B - infect
-        
 
         dI = np.empty_like(I)
-        dI[0] = infect - to_lyso - r * I[0]
-
+        dI[0] = infect - to_lyso - r_mat * I[0]
         #growth flag
         grow = 1.0 if growth else 0.0
         dB   = grow * g * B - infect
         dLys = to_lyso + grow * g * Lys
-        dnut = -grow * g * (B + Lys) + D_n * laplacian(nut, dx, r)
+        dnut = -grow * g * (B + Lys) + D_n * lap(nut)
 
         for i in range(1, n):
-            dI[i] = r * (I[i-1] - I[i])
+            dI[i] = r_mat * (I[i-1] - I[i])
 
         # dLys = to_lyso + g * Lys
-        dP   = (beta * r * I[-1]
+        dP   = (beta * r_mat * I[-1]
                 - k * P * (B + I.sum(axis=0) + Lys)
-                + D_p * laplacian(P, dx, r) - delta * P)
+                + D_p * lap(P) - delta * P)
         # dnut = -g * (B + Lys) + D_n * laplacian(nut, dx)
         ddec = to_lyso
 
@@ -107,19 +134,19 @@ def run(N, n_stages=10, k=K_ADS, B_init=B_INIT, alpha=ALPHA, nutrient=True,
     jac_sparsity = sp.kron(np.ones((nb, nb)), tri, format="csr")
  
     sol = solve_ivp(rhs, (0.0, T), y0, method="BDF", t_eval=t_eval,
-                rtol=1e-6, atol=atol, jac_sparsity=jac_sparsity)
+                    rtol=rtol, atol=atol, jac_sparsity=jac_sparsity)
  
     B = sol.y[0:N, :]
-    pos = np.array([front_position(B[:, ti], x, 0.5 * B_init)
-                    for ti in range(sol.t.size)]) 
-    late = (sol.t > 0.5 * sol.t[-1]) & np.isfinite(pos)
-    speed, _ = np.polyfit(sol.t[late], pos[late], 1)
- 
-    return speed, sol, x
+    pos = np.array([front_position(B[:, ti], r, 0.5 * B_init)
+                    for ti in range(sol.t.size)])
+    finite = pos[np.isfinite(pos)]
+    radius = finite[-1] if finite.size else np.nan
+
+    return radius, sol, r
  
  
 if __name__ == "__main__":
-    for n in (1, 2, 5, 10):
-        v, _, _ = run(1200, n_stages=n)
-        print(f"n_stages = {n:3d}   v = {v:.4f}")
+    R_cart, _, _ = run(600, radial=False)
+    R_rad,  _, _ = run(600, radial=True)
+    print(f"cartesian R = {R_cart:.0f} um   radial R = {R_rad:.0f} um")
  

@@ -1,5 +1,9 @@
-"""Spatial plaque model — steps 1-2: susceptible, infected chain, free phage."""
- 
+"""Spatial plaque model with arbitrium signalling.
+
+Susceptible bacteria, a staged infected chain, lysogens, free phage, nutrient
+and a diffusible arbitrium signal, on a 1-D radial grid.  Three lysogeny rules:
+'constant', 'moi' and 'signal'.
+"""
 import numpy as np
 from scipy.integrate import solve_ivp
 import scipy.sparse as sp
@@ -22,10 +26,15 @@ L       = 6000.0     # μm
 T       = 10.0       # h
 K_ADS   = 160        # comes from eta = 8 * 10^4  and a 0.5mm
 DELTA   = 0.003
+D_A     = 10 * D_P
+SIGMA   = 1.0
+DELTA_A = 2
+K       = 0.06
+HILL    = 2
+ALPHA_MAX = 0.005
  
  
 def laplacian_radial(u, dx, r):
-    """(1/r) d/dr (r du/dr), conservative form, no-flux at both ends."""
     n = len(u)
     rf = np.arange(n + 1) * dx          # cell faces: 0, dx, 2dx, ...
     flux = np.zeros(n + 1)
@@ -48,28 +57,54 @@ def front_position(B_profile, x, level=0.5 * B_INIT):
  
 def run(N, n_stages=10, k=K_ADS, B_init=B_INIT, alpha=ALPHA, nutrient=True,
         g_max=G_MAX, K_monod=K_MONOD, n0=N0, D_n=D_N, tau=TAU, D_p=D_P, beta=BETA,
-        L_dom=L, T=T, n_times=101, rtol=1e-8, atol=1e-10, growth=True, delta=DELTA, radial=True):
-    """Integrate the model on an N-point grid. Returns (speed, sol, x).
- 
-    State layout:  [ B | I_0 ... I_{n-1} | L | P | N | D ],  length (n_stages + 5) * N
+        L_dom=L, T=T, n_times=101, rtol=1e-8, atol=1e-10, growth=True, delta=DELTA, 
+        radial=True, rule='signal', sigma=SIGMA, K=K, delta_A=DELTA_A, hill=HILL, alpha_max=ALPHA_MAX,
+        d_A=D_A):
+    """
+    Integrate the model on an N-point radial grid.
+
+    Returns (radius, sol, r):
+      radius  final plaque radius: the outermost ring where B has fallen below
+              half its initial value at the last output time.  nan if the front
+              never forms.  (A straight-line speed is not reported: the front
+              decelerates to a stop as the lawn exhausts the nutrient, so any
+              fitted slope depends on the window chosen.)
+      sol     the solve_ivp result; sol.y has shape ((n_stages + 6) * N, n_times).
+      r       ring centres, (arange(N) + 0.5) * dx.
+
+    State layout, blocks of N, in this order:
+        [ B | I_0 ... I_{n-1} | L | P | nut | A | dec ],  (n_stages + 6) * N total
+
+    With n = n_stages, block j spans sol.y[j*N : (j+1)*N, :]:
+        B    0            uninfected bacteria
+        I_i  1 .. n       infected, maturation stage i (I_{n-1} is about to lyse)
+        L    n+1          lysogens — these keep growing, unlike dec
+        P    n+2          free phage
+        nut  n+3          nutrient
+        A    n+4          arbitrium signal
+        dec  n+5  (-N:)   cumulative lysogeny decisions; a pure accumulator,
+                          never read by the dynamics
+
+    `rule` selects the lysogeny term: 'constant' (alpha per infection),
+    'moi' (co-infection, rate alpha*k*P on stage-0 cells), or 'signal'
+    (Hill response to A, ceiling alpha_max, half-max at K).
     """
     dx = L_dom / N
     r = (np.arange(N) + 0.5) * dx        # cell centres, either geometry
     lap = ((lambda u: laplacian_radial(u, dx, r)) if radial
            else (lambda u: laplacian_cartesian(u, dx)))
     t_eval = np.linspace(0.0, T, n_times)
- 
-    # n sequential compartments at rate r give mean latency n/r = tau
- 
+  
     B0   = np.full(N, B_init)
     I0 = np.zeros(n_stages * N)
-    I0[0] = 1.0 / (np.pi * dx**2)        # one infected bacterium in the first cell
+    I0[0] = 1.0 / (np.pi * dx**2)        
     P0 = np.zeros(N)
     Lys0 = np.zeros(N)
+    A0 = np.zeros(N)
     # P0[x < 20.0] = 0.1
     nut0 = np.full(N, n0)
     dec0 = np.zeros(N)
-    y0 = np.concatenate([B0, I0, Lys0, P0, nut0, dec0])
+    y0 = np.concatenate([B0, I0, Lys0, P0, nut0, A0, dec0])
  
     def rhs(t, y):
         n   = n_stages
@@ -78,13 +113,19 @@ def run(N, n_stages=10, k=K_ADS, B_init=B_INIT, alpha=ALPHA, nutrient=True,
         Lys = y[(n+1)*N:(n+2)*N]
         P   = y[(n+2)*N:(n+3)*N]
         nut = y[(n+3)*N:(n+4)*N]
+        A   = y[(n+4)*N:(n+5)*N]
         # dec is a pure accumulator — its value is never read
 
         g = g_max * nut / (nut + K_monod) if nutrient else np.ones(N)
         r_mat = (n / tau) * g
 
         infect  = k * P * B
-        to_lyso = alpha * infect
+        if rule == "constant":
+            to_lyso = alpha * infect
+        elif rule == "moi":
+            to_lyso = alpha * k * P * I[0]
+        elif rule == 'signal':
+            to_lyso = alpha_max * A**hill / (K**hill + A**hill) * infect
 
         # dB = g * B - infect
 
@@ -95,7 +136,7 @@ def run(N, n_stages=10, k=K_ADS, B_init=B_INIT, alpha=ALPHA, nutrient=True,
         dB   = grow * g * B - infect
         dLys = to_lyso + grow * g * Lys
         dnut = -grow * g * (B + Lys) + D_n * lap(nut)
-
+        dA = sigma * r_mat * I[-1] - delta_A * A + d_A * lap(A)
         for i in range(1, n):
             dI[i] = r_mat * (I[i-1] - I[i])
 
@@ -106,8 +147,8 @@ def run(N, n_stages=10, k=K_ADS, B_init=B_INIT, alpha=ALPHA, nutrient=True,
         # dnut = -g * (B + Lys) + D_n * laplacian(nut, dx)
         ddec = to_lyso
 
-        return np.concatenate([dB, dI.ravel(), dLys, dP, dnut, ddec])
-    nb  = n_stages + 5
+        return np.concatenate([dB, dI.ravel(), dLys, dP, dnut, dA, ddec])
+    nb  = n_stages + 6
     tri = sp.diags([1.0, 1.0, 1.0], [-1, 0, 1], shape=(N, N))
     jac_sparsity = sp.kron(np.ones((nb, nb)), tri, format="csr")
  
@@ -117,14 +158,13 @@ def run(N, n_stages=10, k=K_ADS, B_init=B_INIT, alpha=ALPHA, nutrient=True,
     B = sol.y[0:N, :]
     pos = np.array([front_position(B[:, ti], r, 0.5 * B_init)
                     for ti in range(sol.t.size)])
-    late = (sol.t > 0.5 * sol.t[-1]) & np.isfinite(pos)
-    speed, _ = np.polyfit(sol.t[late], pos[late], 1)
- 
-    return speed, sol, r
+    finite = pos[np.isfinite(pos)]
+    radius = finite[-1] if finite.size else np.nan
+
+    return radius, sol, r
  
  
 if __name__ == "__main__":
-    v_cart, _, _ = run(600, radial=False)
-    v_rad,  _, _ = run(600, radial=True)
-    print(f"cartesian v = {v_cart:.2f}   radial v = {v_rad:.2f}")
- 
+    R_cart, _, _ = run(600, radial=False)
+    R_rad,  _, _ = run(600, radial=True)
+    print(f"cartesian R = {R_cart:.0f} um   radial R = {R_rad:.0f} um")
